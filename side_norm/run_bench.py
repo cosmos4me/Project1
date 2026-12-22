@@ -6,7 +6,9 @@ in this repository) and the bench are not changed (README.md):
   4 the next-view score   the same error model in the information, no constant factor (side_score.py)
 The size of a side's error is measured after every fit of all cameras, without the ground truth (outline_error.py).
 
-PYTHONPATH=<unihec> python side_norm/run_bench.py [--unit mm|px] [--without a,b] <bench script> <bench arguments>
+PYTHONPATH=<unihec> python side_norm/run_bench.py [--unit px|mm] [--without a,b] <bench script> <bench arguments>
+  --unit      how the score sums the cameras: px (default; each camera's error as the image shift in its own picture) or mm
+              (mm and 0.1 deg; a camera close to the robot then has a small error by geometry and counts for little)
   --without   changes to leave out: masks, offsets, tukey, side (the common amounts in L), score
               side,score: the package's own score with the first-photo offsets and Tukey
 With the score, --select-cfg '{"rank_contour": false}' is needed: every candidate is ranked by it."""
@@ -156,7 +158,7 @@ def exact_start(T, rot_deg, trans_mm, rng):
     return N
 
 
-def install(unit: str = "mm", without=()):
+def install(unit: str = "px", without=()):
     ON.clear(); ON.update(CHANGES - set(without)); SS.UNIT = unit
     if ON & {"tukey", "side"}:
         SF.install(RF, FS, 3.0 if "tukey" in ON else None)
@@ -169,7 +171,7 @@ def install(unit: str = "mm", without=()):
 
 
 if __name__ == "__main__":
-    argv, unit, without = sys.argv[1:], "mm", set()
+    argv, unit, without = sys.argv[1:], "px", set()
     while argv[:1] in (["--unit"], ["--without"]):
         if argv[0] == "--unit":
             unit = argv[1]
