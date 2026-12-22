@@ -2,7 +2,7 @@
 
     L = sum_samples ds / s^2 rho(t - u_side) + sum_sides P / 2 u_side^2,      P = b / tau^2   (outline_error.measure)
 
-The u are solved in closed form inside the normal equations (marginalised).  The fit runs once with Huber as it is and once more
+The u are solved in closed form inside the normal equations (marginalised), all photos and channels in one batch.  The fit runs once with Huber as it is and once more
 from its solution with rho = Tukey's biweight at c s: a sample farther than c x its photo's own scale pulls nothing.
 install() replaces functions of unihec.fine.refine at run time; the package is not changed."""
 import threading
@@ -45,16 +45,16 @@ def install(RF, FS=None, c=3.0):
         return RF.huber(t, huber_c)
 
     def amounts(t, w0, s, g, P, huber_c):
-        """the sides' common amounts: a few reweighted means, first with Huber's weights"""
-        u = torch.zeros(N_UNIT, dtype=t.dtype, device=t.device)
+        """the sides' common amounts, all photos and channels at once (g: photo-channel x side, P: each unit's penalty): a few
+        reweighted means, first with Huber's weights"""
+        u = torch.zeros_like(P)
         for _ in range(6):
             w = w0 * torch.clamp(huber_c / (t - u[g]).abs().clamp_min(1e-9), max=1.0)
-            S = torch.zeros_like(u).index_add_(0, g, w)
-            u = torch.zeros_like(u).index_add_(0, g, w * t) / (S + P)
+            u = torch.zeros_like(P).index_add_(0, g, w * t) / (torch.zeros_like(P).index_add_(0, g, w) + P)
         if _tukey():
             for _ in range(8):
                 w = w0 * weight(t - u[g], s, huber_c)
-                u = torch.zeros_like(u).index_add_(0, g, w * t) / (torch.zeros_like(u).index_add_(0, g, w) + P)
+                u = torch.zeros_like(P).index_add_(0, g, w * t) / (torch.zeros_like(P).index_add_(0, g, w) + P)
         return u
 
     def channels(d, s_m, s_e, delta, kappa, delta_e, cfg):
@@ -68,16 +68,42 @@ def install(RF, FS=None, c=3.0):
     def penalty(d, ch):
         return STATE["P"][ch][int(bool(d["hand"]))]
 
+    def gather(D, delta, kappa, delta_e, sm, se, cfg, nj=None):
+        """every photo's channels at once: distances t, weights before the loss w0, scales s (per sample); with the common
+        amounts the unit of each sample g (photo-channel x side) and each unit's penalty P; with nj the rows J"""
+        T, W0, S, G, P, J = [], [], [], [], [], []
+        common = _common(); N = RF.N_PARAM
+        for d, s_m, s_e in zip(D, sm, se):
+            q = _side(d) if common else None
+            for ch, t, w0, s, k in channels(d, s_m, s_e, delta, kappa, delta_e, cfg):
+                T.append(t); W0.append(w0); S.append(torch.ones_like(t) * s)
+                if common:
+                    G.append(q[k] + N_UNIT * len(P)); P.append(penalty(d, ch))
+                if nj is not None:
+                    Gd = d["G"][k]; Jp = torch.zeros(len(t), N + nj, dtype=dt, device=t.device); Jp[:, :6] = Gd[:, :6]; Jp[:, N:] = Gd[:, 6:6 + nj]
+                    if ch == "m":
+                        Jp[:, RF.I_DELTA] = 1.0
+                        if cfg.kappa:
+                            Jp[:, RF.I_KAPPA] = d["h"]
+                    else:
+                        Jp[:, RF.I_EDGE] = 1.0
+                    J.append(Jp)
+        if not T:
+            return None
+        t = torch.cat(T)
+        g = torch.cat(G) if common else None
+        Pu = torch.as_tensor(P, dtype=t.dtype, device=t.device).repeat_interleave(N_UNIT) if common else None
+        return t, torch.cat(W0), torch.cat(S), g, Pu, (torch.cat(J) if nj is not None else None)
+
     def objective(D, delta, kappa, delta_e, sm, se, cfg):
         if not (_tukey() or _common()):
             return objective0(D, delta, kappa, delta_e, sm, se, cfg)
-        L = 0.0
-        for d, s_m, s_e in zip(D, sm, se):
-            for ch, t, w0, s, k in channels(d, s_m, s_e, delta, kappa, delta_e, cfg):
-                if _common():
-                    g, P = _side(d)[k], penalty(d, ch)
-                    u = amounts(t, w0, s, g, P, cfg.huber_c); t = t - u[g]; L += .5 * P * float((u * u).sum())
-                L += float((w0 * rho(t, s, cfg.huber_c)).sum())
+        X = gather(D, delta, kappa, delta_e, sm, se, cfg); L = 0.0
+        if X is not None:
+            t, w0, s, g, P, _ = X; Lt = 0.0
+            if g is not None:
+                u = amounts(t, w0, s, g, P, cfg.huber_c); t = t - u[g]; Lt = .5 * (P * u * u).sum()
+            L = float(Lt + (w0 * rho(t, s, cfg.huber_c)).sum())
         return (L + 0.5 * (delta / cfg.sd_delta) ** 2 + 0.5 * kappa ** 2 / cfg.sd_kappa ** 2 + RF._edge_prior(delta_e, cfg))
 
     def normal_equations(D, delta, kappa, delta_e, sm, se, cfg, nj, with_priors=True):
@@ -87,24 +113,18 @@ def install(RF, FS=None, c=3.0):
             raise NotImplementedError("FineConfig.edge_shift")
         N = RF.N_PARAM; dev = D[0]["ds"].device
         H = torch.zeros(N + nj, N + nj, dtype=dt, device=dev); b = torch.zeros(N + nj, dtype=dt, device=dev)
-        for d, s_m, s_e in zip(D, sm, se):
-            for ch, t, w0, s, k in channels(d, s_m, s_e, delta, kappa, delta_e, cfg):
-                G = d["G"][k]; J = torch.zeros(len(t), N + nj, dtype=dt, device=dev); J[:, :6] = G[:, :6]; J[:, N:] = G[:, 6:6 + nj]
-                if ch == "m":
-                    J[:, RF.I_DELTA] = 1.0
-                    if cfg.kappa:
-                        J[:, RF.I_KAPPA] = d["h"]
-                else:
-                    J[:, RF.I_EDGE] = 1.0
-                if _common():
-                    g, P = _side(d)[k], penalty(d, ch); u = amounts(t, w0, s, g, P, cfg.huber_c)
-                    w = w0 * weight(t - u[g], s, cfg.huber_c); WJ = J * w[:, None]
-                    U = torch.zeros(N_UNIT, N + nj, dtype=dt, device=dev).index_add_(0, g, WJ)
-                    S = torch.zeros(N_UNIT, dtype=dt, device=dev).index_add_(0, g, w) + P
-                    m = torch.zeros(N_UNIT, dtype=dt, device=dev).index_add_(0, g, w * t)
-                    H += WJ.T @ J - (U / S[:, None]).T @ U; b += WJ.T @ t - U.T @ (m / S)
-                else:
-                    w = w0 * weight(t, s, cfg.huber_c); WJ = J * w[:, None]; H += WJ.T @ J; b += WJ.T @ t
+        X = gather(D, delta, kappa, delta_e, sm, se, cfg, nj)
+        if X is not None:
+            t, w0, s, g, P, J = X
+            if g is not None:
+                u = amounts(t, w0, s, g, P, cfg.huber_c)
+                w = w0 * weight(t - u[g], s, cfg.huber_c); WJ = J * w[:, None]
+                U = torch.zeros(len(P), N + nj, dtype=dt, device=dev).index_add_(0, g, WJ)
+                S = torch.zeros(len(P), dtype=dt, device=dev).index_add_(0, g, w) + P
+                m = torch.zeros(len(P), dtype=dt, device=dev).index_add_(0, g, w * t)
+                H += WJ.T @ J - (U / S[:, None]).T @ U; b += WJ.T @ t - U.T @ (m / S)
+            else:
+                w = w0 * weight(t, s, cfg.huber_c); WJ = J * w[:, None]; H += WJ.T @ J; b += WJ.T @ t
         if with_priors:
             for i, v, sd in ((RF.I_DELTA, delta, cfg.sd_delta), (RF.I_KAPPA, kappa, cfg.sd_kappa), (RF.I_EDGE, delta_e, cfg.sd_delta_edge)):
                 H[i, i] += 1.0 / sd ** 2; b[i] -= v / sd ** 2

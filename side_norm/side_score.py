@@ -6,7 +6,7 @@
 for both channels of L (mask outline with its weight, colour edge), with L's per-camera constants (delta, kappa, delta_E)
 marginalised.  A side however long counts as one reading of its position (error tau); how the samples of a side move
 differently, and that a camera close by sees 1 mm as more pixels (g), keep their information.
-unit "mm": W in mm^2 + (0.1 deg)^2; "px": the mean squared image shift of the workspace box."""
+unit "px" (default): the mean squared image shift of the workspace box in each camera's own picture; "mm": W in mm^2 + (0.1 deg)^2."""
 import math
 
 import numpy as np
@@ -16,9 +16,9 @@ import unihec.info.exact_shared as XS
 from unihec.info.contour import W_RISK
 from unihec.model import exact_silhouette as XG
 
-from outline_error import MASK_W, MIN_ROWS, N_UNIT, links_of, sides
+from outline_error import MASK_W, MIN_ROWS, N_UNIT, QUARTER, links_of, sides
 
-UNIT, STATS = "mm", {}                             # set by run_bench.py: the unit; outline_error.measure's latest result
+UNIT, STATS = "px", {}                             # set by run_bench.py: the unit; outline_error.measure's latest result
 HUBER_MEAN = {False: (0.9806, 0.9180), True: (0.9830, 0.9872)}      # mean Huber factor of (mask, edge), external | on the hand
 SHIFT_PRI = (1.0, 1.0 / 0.5 ** 2, 1.0)             # 1 / sd^2 of delta, kappa, delta_E (FineConfig)
 POSE_PRI = (1 / 0.2 ** 2,) * 3 + (1 / math.radians(20.0) ** 2,) * 3
@@ -35,6 +35,38 @@ def information(G, ds, h, g, s, huber_mean, P_m, P_e, b):
     for JJ, w, P in ((Jm, MASK_W * huber_mean[0] * ds / s[0] ** 2, P_m), (Je, huber_mean[1] * ds / s[1] ** 2, P_e)):
         WJ = JJ * w[:, None]; U = torch.zeros(N_UNIT, d, **kw).index_add_(0, g, WJ); S = torch.zeros(N_UNIT, **kw).index_add_(0, g, w)
         I = I + WJ.T @ JJ - (U / (S + P)[:, None]).T @ U
+    return I / b
+
+
+def sides_batch(n, ds, link, img, n_img):
+    """outline_error.sides for the samples of many photos at once (img: each sample's photo) -> photo x side unit"""
+    gl = img * (N_UNIT // 4) + link
+
+    def z(v):
+        return torch.zeros(n_img * (N_UNIT // 4), dtype=ds.dtype, device=ds.device).index_add_(0, gl, v)
+    th = 0.5 * torch.atan2(2 * z(ds * n[:, 0] * n[:, 1]), z(ds * (n[:, 0] ** 2 - n[:, 1] ** 2)))[gl]
+    a = torch.atan2(-torch.sin(th) * n[:, 0] + torch.cos(th) * n[:, 1], torch.cos(th) * n[:, 0] + torch.sin(th) * n[:, 1])
+    return 4 * gl + torch.remainder(torch.round(a / QUARTER), 4).long()
+
+
+def information_batch(G, ds, h, g, img, n_img, s, huber_mean, P_m, P_e, b):
+    """information() of many photos at once (img: each sample's photo, g: photo x side unit) -> [n_img, 9 + nJ, 9 + nJ]"""
+    n, nj = G.shape[0], G.shape[1] - 6; d = 9 + nj; kw = dict(dtype=G.dtype, device=G.device)
+    I = torch.zeros(n_img, d, d, **kw)
+    if n == 0:
+        return I
+    J = torch.zeros(n, d, **kw); J[:, :6] = G[:, :6]; J[:, 9:] = G[:, 6:]
+    Jm = J.clone(); Jm[:, 6] = 1.0; Jm[:, 7] = h
+    Je = J; Je[:, 8] = 1.0
+    o = torch.argsort(img, stable=True); io = img[o]; cnt = torch.bincount(img, minlength=n_img)
+    pos = torch.arange(n, device=G.device) - (torch.cumsum(cnt, 0) - cnt)[io]; m = int(cnt.max())
+    for JJ, w, P in ((Jm, MASK_W * huber_mean[0] * ds / s[0] ** 2, P_m), (Je, huber_mean[1] * ds / s[1] ** 2, P_e)):
+        WJ = JJ * w[:, None]
+        A = torch.zeros(n_img, m, d, **kw); A[io, pos] = WJ[o]
+        B = torch.zeros(n_img, m, d, **kw); B[io, pos] = JJ[o]
+        U = torch.zeros(n_img * N_UNIT, d, **kw).index_add_(0, g, WJ).view(n_img, N_UNIT, d)
+        S = (torch.zeros(n_img * N_UNIT, **kw).index_add_(0, g, w) + P).view(n_img, N_UNIT)
+        I = I + A.transpose(1, 2) @ B - torch.einsum("nud,nu,nue->nde", U, 1 / S, U)
     return I / b
 
 
@@ -140,6 +172,28 @@ class SideScore:
             self.memo.update({keys[i]: float(v) for i, v in zip(miss, vals)})
         return np.array([self.memo[k] for k in keys], np.float64)
 
+    def _candidates(self, c, Q, hyps):
+        """every candidate (Q) at every hypothesis (hyps) of camera c -> [len(Q), len(hyps), d, d]: _photo of each pair, their
+        contour samples from one batched call"""
+        m, K, J, st, hand = self.meshes[c], self.K[c], self.js[c], self.stats, int(self.hand[c])
+        B, S = len(Q), len(hyps); NI, d = B * S, 9 + len(J); cap = []
+        V, A, C = XG.pose_batch(m, Q)
+        XG.exact_info_batch(m, V, A, C, hyps, K, J, True, 1.0, capture=cap)
+        if not cap:
+            return torch.zeros(B, S, d, d, dtype=XG.DT, device=XG.DEV)
+        smp = {k: torch.cat([p[k] for p in cap]) for k in ("img", "uv", "n", "G", "ds", "h", "body")}
+        uv = smp["uv"] - 0.5                           # FineConfig.pix_off, as the fit's samples
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] <= K[4] - 1) & (uv[:, 1] >= 0) & (uv[:, 1] <= K[5] - 1)
+        img = smp["img"][ok].long(); keep = (torch.bincount(img, minlength=NI) >= MIN_ROWS)[img]; img = img[keep]
+
+        def sel(x):
+            return x[ok][keep]
+        ds = sel(smp["ds"]).to(XG.DT)
+        g = sides_batch(sel(smp["n"])[:, :2].to(XG.DT), ds, self.links[c][sel(smp["body"]).long()], img, NI)
+        I = information_batch(sel(smp["G"]).to(XG.DT), ds, sel(smp["h"]).to(XG.DT), g, img, NI, st["s"][c], HUBER_MEAN[self.hand[c]],
+                              st["P_m"][hand], st["P_e"][hand], st["b_e"])
+        return I.view(B, S, d, d)
+
     def _risk_many(self, cands, chunk):
         n, out, i = len(cands[0]), [], 0
         hw = self.posts[0]._hyp_weights(self.nS).to(XG.DT)
@@ -147,15 +201,14 @@ class SideScore:
             while i < n:
                 b = min(chunk, n - i)
                 try:
-                    R = torch.zeros(b, self.nS, dtype=XG.DT, device=XG.DEV)
-                    for h in range(self.nS):
-                        I = []
-                        for c, (p, m, K, J) in enumerate(zip(self.posts, self.meshes, self.K, self.js)):
-                            Q = [np.asarray(q, np.float64) for q in cands[c][i:i + b]]
-                            S = XG.contour_samples(m, Q, np.asarray(self.hyps[c][h], np.float64), K, J, moving_only=True)
-                            I.append(self.acquired[c][None] + torch.stack([float(p.weight(q)) * self._photo(c, s) for q, s in zip(Q, S)]))
-                        cov = pose_covariances(I, self.jidx, self.n_j)
-                        R[:, h] = sum(torch.einsum("ij,bji->b", self.W[c], cov[c]) for c in range(self.C))
+                    I = []
+                    for c, p in enumerate(self.posts):
+                        Q = [np.asarray(q, np.float64) for q in cands[c][i:i + b]]
+                        w = torch.as_tensor([float(p.weight(q)) for q in Q], dtype=XG.DT, device=XG.DEV)
+                        H = self._candidates(c, Q, [np.asarray(x, np.float64) for x in self.hyps[c][:self.nS]])
+                        I.append((self.acquired[c][None, None] + w[:, None, None, None] * H).reshape(b * self.nS, *H.shape[2:]))
+                    cov = pose_covariances(I, self.jidx, self.n_j)
+                    R = sum(torch.einsum("ij,bji->b", self.W[c], cov[c]) for c in range(self.C)).view(b, self.nS)
                     out.append((R * hw[None].to(R.device)).sum(1).cpu().numpy()); i += b
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
